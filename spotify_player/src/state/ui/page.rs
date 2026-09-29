@@ -80,7 +80,6 @@ pub struct PlaylistsPageUIState {
     pub selected_index: usize,
     pub scroll_offset: f64,
     pub target_scroll_offset: f64,
-    pub scroll_speed: f64,
 }
 
 impl PlaylistsPageUIState {
@@ -89,7 +88,6 @@ impl PlaylistsPageUIState {
             selected_index: 0,
             scroll_offset: 0.0,
             target_scroll_offset: 0.0,
-            scroll_speed: 1.0,
         }
     }
 }

@@ -1,6 +1,8 @@
 //! Turns a rendered ratatui `Buffer` into something comparable: a PNG for buffers that hold the
 //! whole picture (text + halfblock images) and a structural text dump for Kitty placeholders.
 
+use std::collections::HashSet;
+
 use font8x8::UnicodeFonts;
 use image::{Rgba, RgbaImage};
 use ratatui::{
@@ -234,6 +236,34 @@ pub fn kitty_transmits(buf: &Buffer) -> (usize, usize) {
         let apc_bytes = s.len() - strip_apc(s).len();
         (n + s.matches("a=T,").count(), bytes + apc_bytes)
     })
+}
+
+/// Ids of the kitty images uploaded (`a=T`) in a buffer.
+pub fn kitty_transmitted_ids(buf: &Buffer) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for cell in &buf.content {
+        for command in cell.symbol().split("\x1b_G").skip(1) {
+            let keys = command.split(';').next().unwrap_or_default();
+            if keys.split(',').any(|kv| kv == "a=T") {
+                ids.extend(
+                    keys.split(',')
+                        .find_map(|kv| kv.strip_prefix("i="))
+                        .and_then(|id| id.parse::<u32>().ok()),
+                );
+            }
+        }
+    }
+    ids
+}
+
+/// Ids of the kitty images shown by placeholders in a buffer (ignoring the id's extra byte, which
+/// stays unused while ids fit in 24 bits).
+pub fn kitty_shown_ids(buf: &Buffer) -> HashSet<u32> {
+    buf.content
+        .iter()
+        .filter_map(|cell| parse_placeholder_run(&strip_apc(cell.symbol()), cell.fg))
+        .map(|((id, _), _, _)| id)
+        .collect()
 }
 
 /// Structural dump of a buffer rendered with the Kitty protocol.

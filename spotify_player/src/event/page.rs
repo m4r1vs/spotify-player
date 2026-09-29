@@ -755,18 +755,6 @@ fn handle_command_for_playlists_page(
                     }
                     return true;
                 }
-                Command::IncreaseAnimationSpeed => {
-                    if let PageState::Playlists { state } = ui.current_page_mut() {
-                        state.scroll_speed *= 1.5;
-                    }
-                    return true;
-                }
-                Command::DecreaseAnimationSpeed => {
-                    if let PageState::Playlists { state } = ui.current_page_mut() {
-                        state.scroll_speed /= 1.5;
-                    }
-                    return true;
-                }
                 Command::SelectNextOrScrollDown => {
                     let new_index =
                         std::cmp::min(selected_index + offset * items_per_row, n_playlists - 1);

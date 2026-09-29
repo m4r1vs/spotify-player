@@ -470,6 +470,8 @@ pub fn render_playlists_page(
 
         /// Grid rows above and below the visible ones whose covers are prepared ahead of time.
         const PREFETCH_ROWS: usize = 2;
+        /// Speed of the smooth scroll animation.
+        const SCROLL_SPEED: f64 = 2.25;
 
         let data = state.data.read();
         let all_playlists = data
@@ -537,8 +539,8 @@ pub fn render_playlists_page(
 
                 if (state.scroll_offset - state.target_scroll_offset).abs() > 0.1 {
                     let diff = state.target_scroll_offset - state.scroll_offset;
-                    let step = (diff.abs() * 0.3 * state.scroll_speed)
-                        .max(state.scroll_speed)
+                    let step = (diff.abs() * 0.3 * SCROLL_SPEED)
+                        .max(SCROLL_SPEED)
                         .min(diff.abs());
                     state.scroll_offset += diff.signum() * step;
                 } else {
@@ -621,16 +623,20 @@ pub fn render_playlists_page(
             }
         }
 
-        // prepare the covers just outside the view, so they are ready when scrolled to
-        let prefetch_rows = (first_row.saturating_sub(PREFETCH_ROWS)..first_row)
-            .chain(last_row + 1..=(last_row + PREFETCH_ROWS).min(n_rows - 1));
-        for row in prefetch_rows {
+        // prepare the covers just outside the view and send them to the terminal, so they are
+        // ready when scrolled to; nearest rows first, below before above
+        let prefetch_rows = (1..=PREFETCH_ROWS).flat_map(|d| {
+            let below = (last_row + d < n_rows).then_some(last_row + d);
+            [below, first_row.checked_sub(d)]
+        });
+        for row in prefetch_rows.flatten() {
             let items = playlists
                 .iter()
                 .skip(row * items_per_row)
                 .take(items_per_row);
             for url in items.filter_map(|p| p.cover_url.as_deref()) {
                 covers.request(&data, &state.client_sender, &ui.picker, url, max_pending);
+                covers.pretransmit(url);
             }
         }
 

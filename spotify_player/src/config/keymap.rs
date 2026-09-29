@@ -297,14 +297,6 @@ impl Default for KeymapConfig {
                     command: Command::ScrollDown,
                 },
                 Keymap {
-                    key_sequence: "]".into(),
-                    command: Command::IncreaseAnimationSpeed,
-                },
-                Keymap {
-                    key_sequence: "[".into(),
-                    command: Command::DecreaseAnimationSpeed,
-                },
-                Keymap {
                     key_sequence: "s t".into(),
                     command: Command::SortTrackByTitle,
                 },

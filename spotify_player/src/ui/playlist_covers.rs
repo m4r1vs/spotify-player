@@ -2,11 +2,12 @@
 //!
 //! Every cover is encoded once per grid cell size, on background workers, into a
 //! [`SlicedProtocol`]. Scrolling then only changes which rows of an already encoded image are
-//! shown: with the Kitty protocol an image is sent to the terminal once, and later frames only
-//! move its text placeholders.
+//! shown: with the Kitty protocol an image is sent to the terminal once (as a PNG, ahead of it
+//! scrolling into view where possible), and later frames only move its text placeholders.
 
 use std::{
     collections::{HashMap, HashSet},
+    fmt::Write as _,
     num::NonZeroU16,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -16,7 +17,11 @@ use std::{
 };
 
 use anyhow::Context as _;
-use image::DynamicImage;
+use base64::Engine as _;
+use image::{
+    codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder},
+    DynamicImage, ImageEncoder as _,
+};
 use ratatui::{
     buffer::{Buffer, CellDiffOption},
     layout::{Position, Rect, Size},
@@ -38,12 +43,16 @@ use crate::{
 const ENCODE_WORKERS: usize = 2;
 /// How long to wait for a requested cover image before asking the client for it again.
 const IMAGE_REQUEST_RETRY: Duration = Duration::from_secs(10);
-/// Approximate memory kept for encoded covers. Kitty protocols hold on to their transmit data.
+/// Approximate memory kept for encoded covers. Kitty covers count the decoded image the terminal
+/// holds.
 const MEMORY_BUDGET: usize = 128 * 1024 * 1024;
 const MAX_ENTRIES: usize = 512;
-/// Cap on new Kitty image data sent per frame (at least one cover always goes through). A row of
-/// unseen covers then arrives over a few frames instead of stalling a single one.
-pub const TRANSMIT_BUDGET: usize = 2 * 1024 * 1024;
+/// Cap on new Kitty image data sent per frame for visible covers (at least one cover always goes
+/// through). A row of unseen covers then arrives over a few frames instead of stalling one.
+const TRANSMIT_BUDGET: usize = 1024 * 1024;
+/// Lower cap for sending covers just outside the view ahead of time, so preloading costs about one
+/// cover per frame and never stalls scrolling.
+const PRETRANSMIT_BUDGET: usize = 256 * 1024;
 
 /// Geometry of the Playlists page grid, in cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,10 +106,17 @@ struct CellKey {
 struct CoverEntry {
     proto: SlicedProtocol,
     kitty_id: Option<u32>,
+    /// Kitty image data, until it is sent to the terminal.
+    transmit: Option<String>,
     bytes: usize,
     last_used: u64,
-    /// Whether the image data has been sent to the terminal (Kitty sends it on first render).
-    sent: bool,
+}
+
+struct EncodedCover {
+    proto: SlicedProtocol,
+    transmit: Option<String>,
+    /// Approximate memory held for the cover, by us or (for Kitty) by the terminal.
+    bytes: usize,
 }
 
 struct Job {
@@ -116,7 +132,7 @@ struct Encoded {
     url: String,
     kitty_id: u32,
     /// `None` if the source image left the image cache before the job ran.
-    result: anyhow::Result<Option<(SlicedProtocol, usize)>>,
+    result: anyhow::Result<Option<EncodedCover>>,
 }
 
 struct Encoder {
@@ -170,8 +186,8 @@ impl Encoder {
 }
 
 /// Stretch `img` to exactly fill the cover cells (so no padding shows) and encode it for the
-/// picker's protocol. Returns the protocol and its approximate memory footprint.
-fn encode(job: &Job, img: &DynamicImage) -> anyhow::Result<(SlicedProtocol, usize)> {
+/// picker's protocol.
+fn encode(job: &Job, img: &DynamicImage) -> anyhow::Result<EncodedCover> {
     let (font_w, font_h) = job.key.font_size;
     let size = job.key.size;
     let (px_w, px_h) = (
@@ -182,17 +198,69 @@ fn encode(job: &Job, img: &DynamicImage) -> anyhow::Result<(SlicedProtocol, usiz
     let rgba_bytes = px_w as usize * px_h as usize * 4;
 
     if job.key.protocol == ProtocolType::Kitty {
-        // built directly so the store knows the image id and can delete it from the terminal
-        let kitty = Kitty::new(stretched, size, job.kitty_id, is_tmux())
+        let is_tmux = is_tmux();
+        let transmit = kitty_transmit(&stretched, job.kitty_id, is_tmux)?;
+        // `ratatui-image` would send the image itself on first render, as raw RGBA (about 3x the
+        // size of the PNG). Its protocol only draws the placeholders here: it gets a dummy image,
+        // whose one-time transmit is used up by rendering once off screen.
+        let kitty = Kitty::new(DynamicImage::new_rgb8(1, 1), size, job.kitty_id, is_tmux)
             .context("encode kitty cover image")?;
-        // the transmit sequence is base64 encoded RGBA
-        Ok((SlicedProtocol::Kitty(kitty), rgba_bytes / 3 * 4))
+        let proto = SlicedProtocol::Kitty(kitty);
+        let mut scratch = Buffer::empty(Rect::new(0, 0, 1, 1));
+        SlicedImage::new(&proto, SignedPosition { x: 0, y: 0 }).render(scratch.area, &mut scratch);
+        // the terminal holds the decoded image
+        Ok(EncodedCover {
+            proto,
+            transmit: Some(transmit),
+            bytes: rgba_bytes,
+        })
     } else {
         let proto =
             SlicedProtocol::new_with_resize(&job.picker, stretched, size, Resize::Fit(None))
                 .context("encode cover image")?;
-        Ok((proto, rgba_bytes))
+        Ok(EncodedCover {
+            proto,
+            transmit: None,
+            bytes: rgba_bytes,
+        })
     }
+}
+
+/// Kitty command uploading `img` as a PNG with a virtual placement (`U=1`): nothing shows until
+/// unicode placeholders reference `id`.
+fn kitty_transmit(img: &DynamicImage, id: u32, is_tmux: bool) -> anyhow::Result<String> {
+    let rgb = img.to_rgb8();
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(&mut png, CompressionType::Fast, PngFilter::Adaptive)
+        .write_image(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .context("encode kitty cover image to PNG")?;
+    let data = base64::engine::general_purpose::STANDARD.encode(&png);
+
+    let (start, escape, end) = if is_tmux {
+        ("\x1bPtmux;", "\x1b\x1b", "\x1b\\")
+    } else {
+        ("", "\x1b", "")
+    };
+    // the protocol allows at most 4096 bytes of base64 data per chunk; base64 is ASCII, so any
+    // split is on a char boundary
+    let n_chunks = data.len().div_ceil(4096);
+    let mut out = String::with_capacity(data.len() + n_chunks * 40);
+    for i in 0..n_chunks {
+        let chunk = &data[i * 4096..data.len().min((i + 1) * 4096)];
+        out.push_str(start);
+        write!(out, "{escape}_Gq=2,")?;
+        if i == 0 {
+            write!(out, "a=T,U=1,f=100,t=d,i={id},")?;
+        }
+        let more = u8::from(i + 1 < n_chunks);
+        write!(out, "m={more};{chunk}{escape}\\{end}")?;
+    }
+    Ok(out)
 }
 
 /// Same check `ratatui-image` uses to decide whether to wrap escapes for tmux passthrough.
@@ -221,6 +289,8 @@ pub struct CoverStore {
     requested_images: HashMap<String, Instant>,
     /// Kitty image data sent during the current frame.
     frame_sent_bytes: usize,
+    /// Kitty image data to send to the terminal with the current frame.
+    pending_transmits: String,
     pending_deletes: Vec<u32>,
     next_kitty_id: u32,
     encoder: Option<Encoder>,
@@ -248,8 +318,14 @@ impl CoverStore {
         }
         self.pending.clear();
         self.failed.clear();
-        self.pending_deletes
-            .extend(self.entries.drain().filter_map(|(_, e)| e.kitty_id));
+        self.pending_transmits.clear();
+        // covers never sent to the terminal have nothing to delete
+        self.pending_deletes.extend(
+            self.entries
+                .drain()
+                .filter(|(_, e)| e.transmit.is_none())
+                .filter_map(|(_, e)| e.kitty_id),
+        );
     }
 
     /// Whether covers are still being encoded.
@@ -284,18 +360,18 @@ impl CoverStore {
             }
             self.pending.remove(&done.url);
             match done.result {
-                Ok(Some((proto, bytes))) => {
+                Ok(Some(cover)) => {
                     self.encoded += 1;
                     let kitty_id =
-                        matches!(proto, SlicedProtocol::Kitty(_)).then_some(done.kitty_id);
+                        matches!(cover.proto, SlicedProtocol::Kitty(_)).then_some(done.kitty_id);
                     self.entries.insert(
                         done.url,
                         CoverEntry {
-                            proto,
+                            proto: cover.proto,
                             kitty_id,
-                            bytes,
+                            transmit: cover.transmit,
+                            bytes: cover.bytes,
                             last_used: self.frame,
-                            sent: false,
                         },
                     );
                 }
@@ -370,18 +446,39 @@ impl CoverStore {
         let height = entry.proto.size().height;
         let on_screen =
             i32::from(pos.y) < i32::from(clip.height) && i32::from(pos.y) + i32::from(height) > 0;
-        if entry.kitty_id.is_some() && !entry.sent && on_screen {
-            if self.frame_sent_bytes > 0 && self.frame_sent_bytes + entry.bytes > TRANSMIT_BUDGET {
-                return;
-            }
-            self.frame_sent_bytes += entry.bytes;
-            entry.sent = true;
+        if on_screen && !self.transmit(url, TRANSMIT_BUDGET) {
+            return;
         }
-        SlicedImage::new(&entry.proto, pos).render(clip, buf);
+        if let Some(entry) = self.entries.get(url) {
+            SlicedImage::new(&entry.proto, pos).render(clip, buf);
+        }
     }
 
-    /// Finish a frame: evict covers not used recently (keeping at least `keep`) and tell the
-    /// terminal to free evicted Kitty images, via the cell at `anchor`.
+    /// Send the cover for `url` to the terminal before it scrolls into view, if this frame's
+    /// budget allows. Call after rendering the visible covers, which take priority.
+    pub fn pretransmit(&mut self, url: &str) {
+        self.transmit(url, PRETRANSMIT_BUDGET);
+    }
+
+    /// Queue the cover's image data for this frame unless that exceeds `budget`. Returns whether
+    /// the terminal has (or is about to receive) the image.
+    fn transmit(&mut self, url: &str, budget: usize) -> bool {
+        let Some(entry) = self.entries.get_mut(url) else {
+            return false;
+        };
+        let Some(len) = entry.transmit.as_ref().map(String::len) else {
+            return true;
+        };
+        if self.frame_sent_bytes > 0 && self.frame_sent_bytes + len > budget {
+            return false;
+        }
+        self.frame_sent_bytes += len;
+        self.pending_transmits.extend(entry.transmit.take());
+        true
+    }
+
+    /// Finish a frame: evict covers not used recently (keeping at least `keep`), and send the
+    /// terminal this frame's Kitty images and deletions of evicted ones, via the cell at `anchor`.
     pub fn end_frame(&mut self, buf: &mut Buffer, anchor: Position, keep: usize) {
         let limit = MAX_ENTRIES.max(keep);
         let mut total: usize = self.entries.values().map(|e| e.bytes).sum();
@@ -397,20 +494,86 @@ impl CoverStore {
             };
             if let Some(entry) = self.entries.remove(&url) {
                 total -= entry.bytes;
-                self.pending_deletes.extend(entry.kitty_id);
+                if entry.transmit.is_none() {
+                    self.pending_deletes.extend(entry.kitty_id);
+                }
             }
         }
 
-        if self.pending_deletes.is_empty() {
+        if self.pending_deletes.is_empty() && self.pending_transmits.is_empty() {
             return;
         }
         if let Some(cell) = buf.cell_mut(anchor) {
+            // deletes go first in case a new image reuses an evicted id; the anchor precedes all
+            // cover cells, so images arrive before the placeholders showing them
             let mut symbol: String = self.pending_deletes.drain(..).map(kitty_delete).collect();
+            symbol.push_str(&self.pending_transmits);
+            self.pending_transmits.clear();
             symbol.push_str(cell.symbol());
             // the escapes take no space on screen; without this ratatui would compute a width
             // from their text and skip the cells after the anchor
             cell.set_symbol(&symbol)
                 .set_diff_option(CellDiffOption::ForcedWidth(NonZeroU16::MIN));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noise_image() -> DynamicImage {
+        // incompressible enough that the PNG needs several chunks
+        DynamicImage::ImageRgb8(image::RgbImage::from_fn(96, 64, |x, y| {
+            let v = (x * 7919 + y * 104_729) ^ (x * y);
+            image::Rgb([v as u8, (v >> 8) as u8, (v >> 16) as u8])
+        }))
+    }
+
+    #[test]
+    fn kitty_transmit_is_a_chunked_png_upload() {
+        let img = noise_image();
+        let transmit = kitty_transmit(&img, 4242, false).unwrap();
+
+        let commands: Vec<&str> = transmit
+            .split("\x1b_G")
+            .skip(1)
+            .map(|c| c.strip_suffix("\x1b\\").expect("command is terminated"))
+            .collect();
+        assert!(commands.len() > 1, "expected a chunked upload");
+        let mut data = String::new();
+        for (i, command) in commands.iter().enumerate() {
+            let (keys, payload) = command.split_once(';').unwrap();
+            let last = i + 1 == commands.len();
+            let expected = match (i, last) {
+                (0, _) => "q=2,a=T,U=1,f=100,t=d,i=4242,m=1",
+                (_, false) => "q=2,m=1",
+                (_, true) => "q=2,m=0",
+            };
+            assert_eq!(keys, expected, "keys of chunk {i}");
+            assert!(payload.len() <= 4096, "chunk {i} is too large");
+            data.push_str(payload);
+        }
+
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .unwrap();
+        let decoded = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
+        assert_eq!(decoded.to_rgb8(), img.to_rgb8());
+    }
+
+    #[test]
+    fn kitty_transmit_wraps_every_chunk_for_tmux() {
+        let img = noise_image();
+        let plain = kitty_transmit(&img, 4242, false).unwrap();
+        let tmux = kitty_transmit(&img, 4242, true).unwrap();
+
+        let mut wrapped = String::new();
+        for command in plain.split_inclusive("\x1b\\") {
+            wrapped.push_str("\x1bPtmux;");
+            wrapped.push_str(&command.replace('\x1b', "\x1b\x1b"));
+            wrapped.push_str("\x1b\\");
+        }
+        assert_eq!(tmux, wrapped);
     }
 }

@@ -484,6 +484,8 @@ fn playlists_page_kitty() {
 struct PassStats {
     frames: usize,
     transmits: usize,
+    /// Covers sent to the terminal in the same frame they first show, i.e. not preloaded.
+    late_transmits: usize,
     graphics_bytes: usize,
     written_bytes: usize,
     max_written_bytes: usize,
@@ -505,8 +507,14 @@ fn animate_to(h: &mut Harness, target: f64, prev: &mut Buffer) -> PassStats {
             .map(|(_, _, c)| c.symbol().len())
             .sum();
         let (transmits, graphics_bytes) = raster::kitty_transmits(&buf);
+        let shown = raster::kitty_shown_ids(&buf);
+        let late = raster::kitty_transmitted_ids(&buf)
+            .iter()
+            .filter(|id| shown.contains(id))
+            .count();
         stats.frames += 1;
         stats.transmits += transmits;
+        stats.late_transmits += late;
         stats.graphics_bytes += graphics_bytes;
         stats.written_bytes += written;
         stats.max_written_bytes = stats.max_written_bytes.max(written);
@@ -527,9 +535,10 @@ fn animate_to(h: &mut Harness, target: f64, prev: &mut Buffer) -> PassStats {
 fn print_stats(label: &str, s: &PassStats) {
     let frames = s.frames.max(1);
     println!(
-        "{label}: {} frames, {} kitty transmits ({} KiB graphics), written {} KiB total / {} KiB max per frame, render {:.2?} avg / {:.2?} max",
+        "{label}: {} frames, {} kitty transmits ({} late, {} KiB graphics), written {} KiB total / {} KiB max per frame, render {:.2?} avg / {:.2?} max",
         s.frames,
         s.transmits,
+        s.late_transmits,
         s.graphics_bytes / 1024,
         s.written_bytes / 1024,
         s.max_written_bytes / 1024,
@@ -575,6 +584,32 @@ fn playlists_page_scroll_perf() {
         "scrolling back over seen rows re-sent covers"
     );
     assert_eq!(load_requests, 0, "all images were already loaded");
+}
+
+/// Covers of the rows just below the view are sent to the terminal while it rests, so scrolling
+/// onto them sends no image data in the frames where they first show.
+#[test]
+fn playlists_page_preloads_next_rows() {
+    let mut h = Harness::new(ProtocolType::Kitty, WIDE, 120, |_| true);
+    let mut prev = h.settle().pop().unwrap();
+    let row = h.item_height();
+
+    // two rows at once, then one more after resting again
+    for (label, target) in [
+        ("scroll 2 rows", 2.0 * row),
+        ("scroll 1 more row", 3.0 * row),
+    ] {
+        let stats = animate_to(&mut h, target, &mut prev);
+        print_stats(label, &stats);
+        assert!(
+            stats.transmits > 0,
+            "{label}: rows below were never preloaded"
+        );
+        assert_eq!(
+            stats.late_transmits, 0,
+            "{label}: covers were sent to the terminal only once visible"
+        );
+    }
 }
 
 /// Each missing cover image is requested from the client once, not on every frame.
