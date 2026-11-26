@@ -404,7 +404,8 @@ To enable [fuzzy search](https://en.wikipedia.org/wiki/Approximate_string_matchi
 `spotify_player` provides several CLI commands for interacting with Spotify:
 
 - `get`: Get Spotify data (playlist/album/artist data, user's data, etc)
-- `playback`: Interact with the playback (start a playback, play-pause, next, etc)
+- `playback`: Interact with the playback (start a playback, queue items, play-pause, next, etc)
+- `queue`: Add a track, album, or episode to the playback queue (`track|album|episode` via `--id` or `--name`, also available as `playback queue`)
 - `search`: Search spotify
 - `connect`: Connect to a Spotify device
 - `like`: Like currently playing track

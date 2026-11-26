@@ -631,4 +631,56 @@ mod tests {
             "ncspot"
         );
     }
+
+    #[tokio::test]
+    async fn add_item_to_queue_posts_uri_and_falls_back_on_403() {
+        use rspotify::{
+            clients::OAuthClient,
+            model::{EpisodeId, PlayableId, TrackId},
+        };
+        use wiremock::matchers::query_param;
+
+        let primary_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/me/player/queue"))
+            .and(query_param("uri", "spotify:track:3n3Ppam7vgaVa1iaRUc9Lp"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&primary_server)
+            .await;
+
+        let fallback_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/me/player/queue"))
+            .and(query_param("uri", "spotify:track:3n3Ppam7vgaVa1iaRUc9Lp"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&fallback_server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/me/player/queue"))
+            .and(query_param("uri", "spotify:episode:512ojhOuo1ktJprKbVcKyQ"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&primary_server)
+            .await;
+
+        let client = WebApiClient::new(
+            client(&primary_server, false).await,
+            Some(client(&fallback_server, true).await),
+        );
+
+        let track_id = TrackId::from_id("3n3Ppam7vgaVa1iaRUc9Lp").unwrap();
+        client
+            .add_item_to_queue(PlayableId::Track(track_id), None)
+            .await
+            .unwrap();
+
+        let episode_id = EpisodeId::from_id("512ojhOuo1ktJprKbVcKyQ").unwrap();
+        client
+            .add_item_to_queue(PlayableId::Episode(episode_id), None)
+            .await
+            .unwrap();
+    }
 }

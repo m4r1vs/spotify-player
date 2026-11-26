@@ -3,7 +3,7 @@ use clap_complete::Shell;
 
 use crate::cli::EditAction;
 
-use super::{ContextType, ItemType, Key};
+use super::{ContextType, ItemType, Key, QueueItemType};
 
 pub fn init_connect_subcommand() -> Command {
     add_id_or_name_group(Command::new("connect").about("Connect to a Spotify device"))
@@ -74,10 +74,24 @@ fn init_playback_start_subcommand() -> Command {
                 ),
         )
         .subcommand(add_id_or_name_group(
-            Command::new("radio")
-                .about("Start a radio playback")
-                .arg(Arg::new("item_type").value_parser(EnumValueParser::<ItemType>::new())),
+            Command::new("radio").about("Start a radio playback").arg(
+                Arg::new("item_type")
+                    .value_parser(EnumValueParser::<ItemType>::new())
+                    .required(true),
+            ),
         ))
+}
+
+pub fn init_queue_subcommand() -> Command {
+    add_id_or_name_group(
+        Command::new("queue")
+            .about("Add a track, album, or episode to the playback queue")
+            .arg(
+                Arg::new("item_type")
+                    .value_parser(EnumValueParser::<QueueItemType>::new())
+                    .required(true),
+            ),
+    )
 }
 
 fn add_id_or_name_group(cmd: Command) -> Command {
@@ -99,6 +113,7 @@ pub fn init_playback_subcommand() -> Command {
         .about("Interact with the playback")
         .subcommand_required(true)
         .subcommand(init_playback_start_subcommand())
+        .subcommand(init_queue_subcommand())
         .subcommand(Command::new("play-pause").about("Toggle between play and pause"))
         .subcommand(Command::new("play").about("Resume the current playback if stopped"))
         .subcommand(Command::new("pause").about("Pause the current playback if playing"))
@@ -171,6 +186,7 @@ pub fn init_playlist_subcommand() -> Command {
         .subcommand_required(true)
         .subcommand(Command::new("new").about("Create a new playlist")
             .arg(Arg::new("name")
+                .required(true)
                 .value_parser(clap::builder::NonEmptyStringValueParser::new()))
             .arg(Arg::new("description")
                 .value_parser(clap::builder::NonEmptyStringValueParser::new())
@@ -188,11 +204,14 @@ pub fn init_playlist_subcommand() -> Command {
             )
         .subcommand(Command::new("delete").about("Delete a playlist")
             .arg(Arg::new("id")
+                .required(true)
                 .value_parser(clap::builder::NonEmptyStringValueParser::new())))
         .subcommand(Command::new("import").about("Imports all songs from a playlist into another playlist.")
             .arg(Arg::new("from")
+                .required(true)
                 .value_parser(clap::builder::NonEmptyStringValueParser::new()))
             .arg(Arg::new("to")
+                .required(true)
                 .value_parser(clap::builder::NonEmptyStringValueParser::new()))
             .arg(Arg::new("delete")
                 .short('d')
@@ -203,6 +222,7 @@ pub fn init_playlist_subcommand() -> Command {
         .subcommand(Command::new("list").about("Lists all user playlists."))
         .subcommand(Command::new("fork").about("Creates a copy of a playlist and imports it.")
             .arg(Arg::new("id")
+                .required(true)
                 .value_parser(clap::builder::NonEmptyStringValueParser::new())))
         .subcommand(Command::new("sync").about("Syncs imports for all playlists or a single playlist.")
             .arg(Arg::new("id")

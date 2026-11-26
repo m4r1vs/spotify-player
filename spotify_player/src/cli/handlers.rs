@@ -2,8 +2,8 @@ use crate::{auth::AuthConfig, client};
 
 use super::{
     config, init_cli, start_socket, AlbumId, Command, ContextType, EditAction, GetRequest,
-    IdOrName, ItemType, Key, PlaylistCommand, PlaylistId, Request, Response, TrackId,
-    MAX_REQUEST_SIZE,
+    IdOrName, ItemType, Key, PlaylistCommand, PlaylistId, QueueItemType, Request, Response,
+    TrackId, MAX_REQUEST_SIZE,
 };
 use anyhow::{Context, Result};
 use clap::{ArgMatches, Id};
@@ -72,8 +72,23 @@ fn handle_get_subcommand(args: &ArgMatches) -> Request {
     request
 }
 
+fn handle_queue_subcommand(args: &ArgMatches) -> Request {
+    let item_type = *args
+        .get_one::<QueueItemType>("item_type")
+        .expect("item_type is required");
+    let id_or_name = get_id_or_name(args);
+    Request::Queue {
+        item_type,
+        id_or_name,
+    }
+}
+
 fn handle_playback_subcommand(args: &ArgMatches) -> Result<Request> {
     let (cmd, args) = args.subcommand().expect("playback subcommand is required");
+    if cmd == "queue" {
+        return Ok(handle_queue_subcommand(args));
+    }
+
     let command = match cmd {
         "start" => match args.subcommand() {
             Some(("track", args)) => Command::StartTrack(get_id_or_name(args)),
@@ -180,6 +195,58 @@ fn try_connect_to_client(socket: &UdpSocket, configs: &config::Configs) -> Resul
     Ok(())
 }
 
+pub(super) fn build_request(cmd: &str, args: &ArgMatches) -> Result<Request> {
+    match cmd {
+        "get" => Ok(handle_get_subcommand(args)),
+        "playback" => handle_playback_subcommand(args),
+        "queue" => Ok(handle_queue_subcommand(args)),
+        "playlist" => handle_playlist_subcommand(args),
+        "connect" => Ok(Request::Connect(get_id_or_name(args))),
+        "like" => Ok(Request::Like {
+            unlike: args.get_flag("unlike"),
+        }),
+        "search" => Ok(Request::Search {
+            query: args
+                .get_one::<String>("query")
+                .expect("query is required")
+                .to_owned(),
+        }),
+        "lyrics" => Ok(Request::Lyrics {
+            id_or_name: try_get_id_or_name(args),
+        }),
+        _ => unreachable!(),
+    }
+}
+
+pub(super) fn format_response_output(data: &[u8]) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(data)
+}
+
+fn print_playlist_notice(request: &Request) {
+    use rspotify::model::Id;
+
+    if let Request::Playlist(cmd) = request {
+        match cmd {
+            PlaylistCommand::Import { from, to, .. } => {
+                println!("Importing '{}' into '{}'...\n", from.id(), to.id());
+            }
+            PlaylistCommand::Fork { id } => {
+                println!("Forking '{}'...\n", id.id());
+            }
+            PlaylistCommand::Sync { id: Some(id), .. } => {
+                println!("Syncing imports for playlist '{}'...\n", id.id());
+            }
+            PlaylistCommand::Sync { id: None, .. } => {
+                println!("Syncing imports for all playlists...\n");
+            }
+            PlaylistCommand::New { .. }
+            | PlaylistCommand::Delete { .. }
+            | PlaylistCommand::List
+            | PlaylistCommand::Edit { .. } => {}
+        }
+    }
+}
+
 pub fn handle_cli_subcommand(cmd: &str, args: &ArgMatches) -> Result<()> {
     let configs = config::get_config();
 
@@ -216,29 +283,15 @@ pub fn handle_cli_subcommand(cmd: &str, args: &ArgMatches) -> Result<()> {
     try_connect_to_client(&socket, configs).context("try to connect to a client")?;
 
     // construct a socket request based on the CLI command and its arguments
-    let request = match cmd {
-        "get" => handle_get_subcommand(args),
-        "playback" => handle_playback_subcommand(args)?,
-        "playlist" => handle_playlist_subcommand(args)?,
-        "connect" => Request::Connect(get_id_or_name(args)),
-        "like" => Request::Like {
-            unlike: args.get_flag("unlike"),
-        },
-        "search" => Request::Search {
-            query: args
-                .get_one::<String>("query")
-                .expect("query is required")
-                .to_owned(),
-        },
-        "lyrics" => Request::Lyrics {
-            id_or_name: try_get_id_or_name(args),
-        },
-        _ => unreachable!(),
-    };
+    let request = build_request(cmd, args)?;
+    print_playlist_notice(&request);
 
     // send the request to the client's socket
     let request_buf = serde_json::to_vec(&request)?;
-    assert!(request_buf.len() <= MAX_REQUEST_SIZE);
+    anyhow::ensure!(
+        request_buf.len() <= MAX_REQUEST_SIZE,
+        "serialized CLI request exceeds {MAX_REQUEST_SIZE} bytes"
+    );
     socket.send(&request_buf)?;
 
     // receive and handle a response from the client's socket
@@ -248,7 +301,7 @@ pub fn handle_cli_subcommand(cmd: &str, args: &ArgMatches) -> Result<()> {
             std::process::exit(1);
         }
         Response::Ok(data) => {
-            println!("{}", String::from_utf8_lossy(&data).replace("\\n", "\n"));
+            println!("{}", format_response_output(&data));
             std::process::exit(0);
         }
     }
@@ -301,10 +354,9 @@ fn handle_playlist_subcommand(args: &ArgMatches) -> Result<Request> {
 
             let delete = args.get_flag("delete");
 
-            let from = PlaylistId::from_id(from_s.clone())?;
-            let to = PlaylistId::from_id(to_s.clone())?;
+            let from = PlaylistId::from_id(from_s)?;
+            let to = PlaylistId::from_id(to_s)?;
 
-            println!("Importing '{from_s}' into '{to_s}'...\n");
             PlaylistCommand::Import { from, to, delete }
         }
         "fork" => {
@@ -313,22 +365,17 @@ fn handle_playlist_subcommand(args: &ArgMatches) -> Result<Request> {
                 .expect("Playlist id is required.")
                 .to_owned();
 
-            let id = PlaylistId::from_id(id_s.clone())?;
+            let id = PlaylistId::from_id(id_s)?;
 
-            println!("Forking '{id_s}'...\n");
             PlaylistCommand::Fork { id }
         }
         "sync" => {
             let id_s = args.get_one::<String>("id");
             let delete = args.get_flag("delete");
 
-            let pid = if let Some(id_s) = id_s {
-                println!("Syncing imports for playlist '{id_s}'...\n");
-                Some(PlaylistId::from_id(id_s.to_owned())?)
-            } else {
-                println!("Syncing imports for all playlists...\n");
-                None
-            };
+            let pid = id_s
+                .map(|s| PlaylistId::from_id(s.to_owned()))
+                .transpose()?;
 
             PlaylistCommand::Sync { id: pid, delete }
         }

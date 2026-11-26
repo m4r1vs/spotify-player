@@ -21,13 +21,13 @@ use crate::{
     },
 };
 use rspotify::{
-    model::LibraryId,
+    model::{EpisodeId, LibraryId},
     prelude::{BaseClient, OAuthClient},
 };
 
 use super::{
     Command, Deserialize, EditAction, GetRequest, IdOrName, ItemId, ItemType, Key, PlaylistCommand,
-    Response, Serialize, MAX_REQUEST_SIZE,
+    QueueItemType, Response, Serialize, MAX_REQUEST_SIZE,
 };
 
 pub async fn start_socket(
@@ -141,6 +141,13 @@ async fn handle_socket_request(
         }
         Request::Playback(command) => {
             handle_playback_request(client, state, command).await?;
+            Ok(Vec::new())
+        }
+        Request::Queue {
+            item_type,
+            id_or_name,
+        } => {
+            handle_queue_request(client, item_type, id_or_name).await?;
             Ok(Vec::new())
         }
         Request::Connect(data) => {
@@ -483,6 +490,56 @@ async fn handle_playback_request(
             .handle_player_request(player_request, playback)
             .await?;
     }
+    Ok(())
+}
+
+async fn handle_queue_request(
+    client: &AppClient,
+    item_type: QueueItemType,
+    id_or_name: IdOrName,
+) -> Result<()> {
+    match item_type {
+        QueueItemType::Track => {
+            let ItemId::Track(id) = get_spotify_id(client, ItemType::Track, id_or_name).await?
+            else {
+                anyhow::bail!("Unable to get track id");
+            };
+            client
+                .add_item_to_queue(PlayableId::Track(id), None)
+                .await?;
+        }
+        QueueItemType::Album => {
+            let ItemId::Album(id) = get_spotify_id(client, ItemType::Album, id_or_name).await?
+            else {
+                anyhow::bail!("Unable to get album id");
+            };
+            client.add_album_to_queue(id).await?;
+        }
+        QueueItemType::Episode => {
+            let episode_id = match id_or_name {
+                IdOrName::Id(id) => EpisodeId::from_id(id)?,
+                IdOrName::Name(name) => {
+                    let results = client
+                        .search_specific_type(&name, rspotify::model::SearchType::Episode)
+                        .await?;
+
+                    match results {
+                        rspotify::model::SearchResult::Episodes(page) => {
+                            let Some(ep) = page.items.into_iter().next() else {
+                                anyhow::bail!("Cannot find episode with name='{name}'");
+                            };
+                            ep.id
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            };
+            client
+                .add_item_to_queue(PlayableId::Episode(episode_id), None)
+                .await?;
+        }
+    }
+
     Ok(())
 }
 

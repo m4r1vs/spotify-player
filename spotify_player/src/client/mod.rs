@@ -673,14 +673,7 @@ impl AppClient {
                     .await?;
             }
             ClientRequest::AddAlbumToQueue(album_id) => {
-                let album_context = self.album_context(album_id).await?;
-
-                if let Context::Album { album: _, tracks } = album_context {
-                    for track in tracks {
-                        self.add_item_to_queue(PlayableId::Track(track.id), None)
-                            .await?;
-                    }
-                }
+                self.add_album_to_queue(album_id).await?;
             }
             ClientRequest::DeleteTrackFromPlaylist(playlist_id, track_id) => {
                 self.delete_track_from_playlist(&state, playlist_id, track_id)
@@ -1249,6 +1242,20 @@ impl AppClient {
             .deref()
             .search(query, typ, None, None, None, None)
             .await?)
+    }
+
+    /// Add all tracks of an album to the playback queue in order
+    pub async fn add_album_to_queue(&self, album_id: AlbumId<'_>) -> Result<()> {
+        let album_context = self.album_context(album_id).await?;
+
+        if let Context::Album { album: _, tracks } = album_context {
+            for track in tracks {
+                self.add_item_to_queue(PlayableId::Track(track.id), None)
+                    .await?;
+            }
+        }
+
+        Ok(())
     }
 
     /// Add a playable item to a playlist
