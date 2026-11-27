@@ -254,7 +254,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_r4_subcommands_into_requests() {
+    fn parses_cli_subcommands_into_requests() {
         assert_eq!(
             parse_request(&["spotify_player", "search", "miles davis"]).unwrap(),
             Request::Search {
