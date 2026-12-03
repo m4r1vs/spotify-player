@@ -38,13 +38,20 @@ pub mod utils;
 #[cfg(all(test, feature = "image"))]
 mod visual_test;
 
+/// Frame interval of the Playlists page scroll animation. Its per-frame step is tuned for this
+/// rate, so the animation runs at it regardless of `app_refresh_duration_in_ms`.
+const ANIMATION_FRAME_DURATION: std::time::Duration = std::time::Duration::from_millis(32);
+
 /// Run the application UI
 pub fn run(state: &SharedState, mut terminal: Terminal) -> Result<()> {
     let ui_refresh_duration = std::time::Duration::from_millis(
         config::get_config().app_config.app_refresh_duration_in_ms,
     );
+    let tick = ui_refresh_duration.min(ANIMATION_FRAME_DURATION);
+    let mut last_draw: Option<std::time::Instant> = None;
     let mut last_terminal_size = None;
     let mut last_overlay_state = false;
+    let mut last_playlists_scroll = None;
 
     loop {
         {
@@ -53,6 +60,19 @@ pub fn run(state: &SharedState, mut terminal: Terminal) -> Result<()> {
                 clean_up(terminal).context("clean up UI resources")?;
                 std::process::exit(0);
             }
+
+            // Between regular refreshes, still draw while the Playlists page scroll animates or
+            // its selection/scroll target changed (an animation may be about to start).
+            let refresh_due = last_draw.is_none_or(|t| t.elapsed() >= ui_refresh_duration);
+            let playlists_scroll = playlists_scroll_state(&ui);
+            let animating = playlists_scroll
+                .is_some_and(|s| s.is_animating() || Some(s) != last_playlists_scroll);
+            if !refresh_due && !animating {
+                drop(ui);
+                std::thread::sleep(tick);
+                continue;
+            }
+            last_draw = Some(std::time::Instant::now());
 
             let terminal_size = terminal.size()?;
             let overlay_state = ui.popup.is_some() || !ui.input_key_sequence.keys.is_empty();
@@ -83,9 +103,35 @@ pub fn run(state: &SharedState, mut terminal: Terminal) -> Result<()> {
             }) {
                 tracing::error!("Failed to render the application: {err:#}");
             }
+            last_playlists_scroll = playlists_scroll_state(&ui);
         }
 
-        std::thread::sleep(ui_refresh_duration);
+        std::thread::sleep(tick);
+    }
+}
+
+/// Scroll-related state of the Playlists page, if it is the current page.
+#[derive(Clone, Copy, PartialEq)]
+struct PlaylistsScrollState {
+    selected_index: usize,
+    scroll_offset: f64,
+    target_scroll_offset: f64,
+}
+
+impl PlaylistsScrollState {
+    fn is_animating(self) -> bool {
+        (self.scroll_offset - self.target_scroll_offset).abs() > f64::EPSILON
+    }
+}
+
+fn playlists_scroll_state(ui: &crate::state::UIState) -> Option<PlaylistsScrollState> {
+    match ui.current_page() {
+        PageState::Playlists { state } => Some(PlaylistsScrollState {
+            selected_index: state.selected_index,
+            scroll_offset: state.scroll_offset,
+            target_scroll_offset: state.target_scroll_offset,
+        }),
+        _ => None,
     }
 }
 
