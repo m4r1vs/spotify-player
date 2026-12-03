@@ -13,7 +13,7 @@ use tracing::Instrument;
 
 use crate::{
     cli::Request,
-    client::{AppClient, PlayerRequest},
+    client::{AlbumPlaylist, AppClient, PlayerRequest, PLAYLIST_ITEMS_LIMIT},
     config::{self, get_cache_folder_path},
     state::{
         AlbumId, ArtistId, Context, ContextId, Id, PlayableId, Playback, PlaybackMetadata,
@@ -194,7 +194,7 @@ async fn handle_socket_request(
             Ok(Vec::new())
         }
         Request::Playlist(command) => {
-            let resp = handle_playlist_request(client, command).await?;
+            let resp = handle_playlist_request(client, state, command).await?;
             Ok(resp.into_bytes())
         }
         Request::Search { query } => {
@@ -543,7 +543,11 @@ async fn handle_queue_request(
     Ok(())
 }
 
-async fn handle_playlist_request(client: &AppClient, command: PlaylistCommand) -> Result<String> {
+async fn handle_playlist_request(
+    client: &AppClient,
+    state: Option<&SharedState>,
+    command: PlaylistCommand,
+) -> Result<String> {
     let uid = client.current_user().await?.id;
 
     match command {
@@ -695,25 +699,18 @@ async fn handle_playlist_request(client: &AppClient, command: PlaylistCommand) -
                         playlist_id.id()
                     ))
                 } else if let Some(album_id) = album_id {
-                    let album = client.album(album_id, None).await?;
-                    let track_ids: Vec<rspotify::model::PlayableId> = album
-                        .tracks
-                        .items
-                        .into_iter()
-                        .filter_map(|t| t.id.map(rspotify::model::PlayableId::Track))
-                        .collect();
-                    let track_count = track_ids.len();
-
-                    if !track_ids.is_empty() {
+                    let (album, tracks) = client.album_tracks(album_id).await?;
+                    let track_ids = album_playable_ids(&tracks);
+                    for chunk in track_ids.chunks(PLAYLIST_ITEMS_LIMIT) {
                         client
-                            .playlist_add_items(playlist_id.clone(), track_ids, None)
+                            .playlist_add_items(playlist_id.clone(), chunk.iter().cloned(), None)
                             .await?;
                     }
 
                     Ok(format!(
                         "Album '{}' ({} tracks) added to playlist '{}'",
                         album.name,
-                        track_count,
+                        track_ids.len(),
                         playlist_id.id()
                     ))
                 } else {
@@ -735,20 +732,13 @@ async fn handle_playlist_request(client: &AppClient, command: PlaylistCommand) -
                         playlist_id.id()
                     ))
                 } else if let Some(album_id) = album_id {
-                    let album = client.album(album_id, None).await?;
-                    let track_ids: Vec<rspotify::model::PlayableId> = album
-                        .tracks
-                        .items
-                        .into_iter()
-                        .filter_map(|t| t.id.map(rspotify::model::PlayableId::Track))
-                        .collect();
-                    let track_count = track_ids.len();
-
-                    if !track_ids.is_empty() {
+                    let (album, tracks) = client.album_tracks(album_id).await?;
+                    let track_ids = album_playable_ids(&tracks);
+                    for chunk in track_ids.chunks(PLAYLIST_ITEMS_LIMIT) {
                         client
                             .playlist_remove_all_occurrences_of_items(
                                 playlist_id.clone(),
-                                track_ids,
+                                chunk.iter().cloned(),
                                 None,
                             )
                             .await?;
@@ -757,7 +747,7 @@ async fn handle_playlist_request(client: &AppClient, command: PlaylistCommand) -
                     Ok(format!(
                         "Album '{}' ({} tracks) removed from playlist '{}'",
                         album.name,
-                        track_count,
+                        track_ids.len(),
                         playlist_id.id()
                     ))
                 } else {
@@ -765,7 +755,41 @@ async fn handle_playlist_request(client: &AppClient, command: PlaylistCommand) -
                 }
             }
         },
+        PlaylistCommand::FromAlbum { album_id } => {
+            let album_id = match album_id {
+                Some(id) => id,
+                None => current_playback(client, state)
+                    .await?
+                    .and_then(|playback| match playback.item {
+                        Some(rspotify::model::PlayableItem::Track(track)) => track.album.id,
+                        _ => None,
+                    })
+                    .context("No track with an album is currently playing")?,
+            };
+
+            Ok(
+                match client.create_playlist_from_album(state, album_id).await? {
+                    AlbumPlaylist::Created { playlist, tracks } => format!(
+                        "Created playlist '{}' with {tracks} tracks (id '{}').",
+                        playlist.name,
+                        playlist.id.id()
+                    ),
+                    AlbumPlaylist::Existing(playlist) => format!(
+                        "Playlist '{}' already exists (id '{}').",
+                        playlist.name,
+                        playlist.id.id()
+                    ),
+                },
+            )
+        }
     }
+}
+
+fn album_playable_ids(tracks: &[crate::state::Track]) -> Vec<PlayableId<'_>> {
+    tracks
+        .iter()
+        .map(|t| PlayableId::Track(t.id.as_ref()))
+        .collect()
 }
 
 const TRACK_BUFFER_CAP: usize = 100;

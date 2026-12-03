@@ -101,6 +101,10 @@ pub enum PlaylistCommand {
         track_id: Option<TrackId<'static>>,
         album_id: Option<AlbumId<'static>>,
     },
+    /// Create a playlist from an album, by default the album of the currently playing track.
+    FromAlbum {
+        album_id: Option<AlbumId<'static>>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -439,6 +443,29 @@ mod tests {
                 track_id: Some(TrackId::from_id("3n3Ppam7vgaVa1iaRUc9Lp").unwrap()),
                 album_id: None,
             })
+        );
+
+        assert_eq!(
+            parse_request(&["spotify_player", "playlist", "from-album"]).unwrap(),
+            Request::Playlist(PlaylistCommand::FromAlbum { album_id: None })
+        );
+
+        assert_eq!(
+            parse_request(&[
+                "spotify_player",
+                "playlist",
+                "from-album",
+                "4aawyAB9vmqN3uQ7FjRGTy",
+            ])
+            .unwrap(),
+            Request::Playlist(PlaylistCommand::FromAlbum {
+                album_id: Some(AlbumId::from_id("4aawyAB9vmqN3uQ7FjRGTy").unwrap()),
+            })
+        );
+
+        assert!(
+            parse_request(&["spotify_player", "playlist", "from-album", "not an id"]).is_err(),
+            "invalid album ids are rejected"
         );
 
         assert_eq!(

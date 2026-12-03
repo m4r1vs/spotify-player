@@ -342,10 +342,7 @@ pub fn handle_action_in_context(
                 Ok(true)
             }
             Action::CreatePlaylist => {
-                client_pub.send(ClientRequest::CreatePlaylistFromAlbum {
-                    album_id: album.id,
-                    album_name: album.name,
-                })?;
+                client_pub.send(ClientRequest::CreatePlaylistFromAlbum(album.id))?;
                 ui.popup = None;
                 Ok(true)
             }

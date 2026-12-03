@@ -152,7 +152,7 @@ This repository is a custom fork that introduces several features and modificati
 
 ### Commands and Actions
 - **Quickplay Command**: Added a `quickplay` command for faster playback initiation without opening context menus.
-- **CreatePlaylistFromAlbum**: A new action that allows users to create a playlist directly from all songs in an album.
+- **CreatePlaylistFromAlbum**: A new action that allows users to create a playlist directly from all songs in an album. Also exposed as the `playlist from-album` CLI subcommand; both share `AppClient::create_playlist_from_album`, which skips creation if the user already owns a playlist with the album's name.
 
 ### Configuration
 - **`default_page`**: Added a configuration option to set the initial page on startup.

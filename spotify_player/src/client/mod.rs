@@ -38,6 +38,20 @@ pub use request::*;
 use serde::Deserialize;
 pub(crate) use spotify::{PkceWebApiClient, WebApiClient};
 
+/// Maximum number of items per request when adding to or removing from a playlist.
+pub const PLAYLIST_ITEMS_LIMIT: usize = 100;
+
+/// Outcome of [`AppClient::create_playlist_from_album`].
+#[derive(Debug)]
+pub enum AlbumPlaylist {
+    Created {
+        playlist: Playlist,
+        tracks: usize,
+    },
+    /// The user already owns a playlist named after the album.
+    Existing(Playlist),
+}
+
 fn patch_missing_track_external_ids(response: &mut serde_json::Value) {
     let Some(item) = response.get_mut("item") else {
         return;
@@ -730,12 +744,22 @@ impl AppClient {
                 )
                 .await?;
             }
-            ClientRequest::CreatePlaylistFromAlbum {
-                album_id,
-                album_name,
-            } => {
-                self.create_playlist_from_album(&state, album_id, &album_name)
-                    .await?;
+            ClientRequest::CreatePlaylistFromAlbum(album_id) => {
+                match self
+                    .create_playlist_from_album(Some(&state), album_id)
+                    .await?
+                {
+                    AlbumPlaylist::Created { playlist, tracks } => tracing::info!(
+                        "Created playlist (name={},id={}) with {tracks} tracks from its album",
+                        playlist.name,
+                        playlist.id
+                    ),
+                    AlbumPlaylist::Existing(playlist) => tracing::info!(
+                        "Playlist (name={},id={}) for the album already exists",
+                        playlist.name,
+                        playlist.id
+                    ),
+                }
             }
             #[cfg(feature = "image")]
             ClientRequest::LoadImage(url) => {
@@ -965,20 +989,23 @@ impl AppClient {
             .collect())
     }
 
-    /// Get all playlists of the current user
-    pub async fn current_user_playlists(&self) -> Result<Vec<Playlist>> {
+    /// Get all playlists in the current user's library, including same-named ones
+    async fn all_user_playlists(&self) -> Result<Vec<Playlist>> {
         let playlists = self
             .all_paging_items::<rspotify::model::SimplifiedPlaylist>(
                 "me/playlists",
                 0, // we don't know the total number of playlists beforehand
             )
             .await?;
+        Ok(playlists.into_iter().map(Playlist::from).collect())
+    }
 
+    /// Get all playlists of the current user
+    pub async fn current_user_playlists(&self) -> Result<Vec<Playlist>> {
         let mut unique_playlists = Vec::new();
         let mut seen_names = HashSet::new();
 
-        for p in playlists {
-            let playlist: Playlist = p.into();
+        for playlist in self.all_user_playlists().await? {
             if seen_names.insert(playlist.name.clone()) {
                 unique_playlists.push(playlist);
             }
@@ -1937,34 +1964,50 @@ impl AppClient {
         Ok(())
     }
 
-    /// Create a new playlist from an album
-    async fn create_playlist_from_album(
+    /// Get an album and all of its tracks
+    pub async fn album_tracks(&self, album_id: AlbumId<'_>) -> Result<(Album, Vec<Track>)> {
+        match self.album_context(album_id).await? {
+            Context::Album { album, tracks } => Ok((album, tracks)),
+            _ => anyhow::bail!("expected an album context"),
+        }
+    }
+
+    /// Create a private playlist named after an album and containing all of its tracks.
+    ///
+    /// If the current user already owns a playlist with the album's name, that playlist is
+    /// returned instead. With `state`, a created playlist is also added to the user's library data.
+    pub async fn create_playlist_from_album(
         &self,
-        state: &SharedState,
-        album_id: AlbumId<'static>,
-        album_name: &str,
-    ) -> Result<()> {
-        let context = self.album_context(album_id).await?;
-        let Context::Album { tracks, .. } = context else {
-            return Err(anyhow::anyhow!("Expected album context"));
+        state: Option<&SharedState>,
+        album_id: AlbumId<'_>,
+    ) -> Result<AlbumPlaylist> {
+        let (album, tracks) = self.album_tracks(album_id).await?;
+
+        let cached_user_id =
+            state.and_then(|s| s.data.read().user_data.user.as_ref().map(|u| u.id.clone()));
+        let user_id = match cached_user_id {
+            Some(id) => id,
+            None => self.current_user().await.context("get current user")?.id,
         };
 
-        let user_id = state
-            .data
-            .read()
-            .user_data
-            .user
-            .as_ref()
-            .map(|u| u.id.clone())
-            .context("Failed to get current user ID")?;
+        // `current_user_playlists` drops same-named playlists, which could hide an owned one
+        // behind a followed playlist of the same name
+        if let Some(existing) = self
+            .all_user_playlists()
+            .await?
+            .into_iter()
+            .find(|p| p.name == album.name && p.owner.1 == user_id)
+        {
+            return Ok(AlbumPlaylist::Existing(existing));
+        }
 
         let playlist: Playlist = self
             .user_playlist_create(
                 user_id,
-                album_name,
+                &album.name,
                 Some(false),
                 Some(false),
-                Some(&format!("All songs of album {album_name}")),
+                Some(&format!("All songs of album {}", album.name)),
             )
             .await?
             .into();
@@ -1973,27 +2016,24 @@ impl AppClient {
             .iter()
             .map(|t| PlayableId::Track(t.id.as_ref()))
             .collect::<Vec<_>>();
-
-        for chunk in track_ids.chunks(100) {
+        for chunk in track_ids.chunks(PLAYLIST_ITEMS_LIMIT) {
             self.playlist_add_items(playlist.id.as_ref(), chunk.iter().cloned(), None)
                 .await?;
         }
 
-        tracing::info!(
-            "new playlist (name={},id={}) from album {} was successfully created",
-            playlist.name,
-            playlist.id,
-            album_name
-        );
+        if let Some(state) = state {
+            state
+                .data
+                .write()
+                .user_data
+                .playlists
+                .insert(0, PlaylistFolderItem::Playlist(playlist.clone()));
+        }
 
-        state
-            .data
-            .write()
-            .user_data
-            .playlists
-            .insert(0, PlaylistFolderItem::Playlist(playlist));
-
-        Ok(())
+        Ok(AlbumPlaylist::Created {
+            playlist,
+            tracks: track_ids.len(),
+        })
     }
 
     #[cfg(feature = "notify")]

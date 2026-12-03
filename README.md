@@ -411,6 +411,7 @@ To enable [fuzzy search](https://en.wikipedia.org/wiki/Approximate_string_matchi
 - `like`: Like currently playing track
 - `authenticate`: Authenticate the application
 - `playlist`: Playlist editing (new, delete, import, fork, etc)
+  - `playlist from-album [album_id]`: create a private playlist with all tracks of an album, named after it (defaults to the album of the currently playing track). If you already own a playlist with that name, it is reported instead of creating a duplicate.
 
 For more details, run `spotify_player -h` or `spotify_player {command} -h`.
 

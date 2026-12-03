@@ -59,10 +59,7 @@ pub enum ClientRequest {
         collab: bool,
         desc: String,
     },
-    CreatePlaylistFromAlbum {
-        album_id: AlbumId<'static>,
-        album_name: String,
-    },
+    CreatePlaylistFromAlbum(AlbumId<'static>),
     #[cfg(feature = "image")]
     LoadImage(String),
 }

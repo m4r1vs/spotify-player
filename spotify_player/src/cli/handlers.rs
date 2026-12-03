@@ -242,7 +242,8 @@ fn print_playlist_notice(request: &Request) {
             PlaylistCommand::New { .. }
             | PlaylistCommand::Delete { .. }
             | PlaylistCommand::List
-            | PlaylistCommand::Edit { .. } => {}
+            | PlaylistCommand::Edit { .. }
+            | PlaylistCommand::FromAlbum { .. } => {}
         }
     }
 }
@@ -341,6 +342,14 @@ fn handle_playlist_subcommand(args: &ArgMatches) -> Result<Request> {
             PlaylistCommand::Delete { id: pid }
         }
         "list" => PlaylistCommand::List,
+        "from-album" => {
+            let album_id = args
+                .get_one::<String>("album_id")
+                .map(|s| AlbumId::from_id(s.to_owned()))
+                .transpose()?;
+
+            PlaylistCommand::FromAlbum { album_id }
+        }
         "import" => {
             let from_s = args
                 .get_one::<String>("from")
